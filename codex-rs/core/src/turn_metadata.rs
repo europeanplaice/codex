@@ -61,9 +61,25 @@ pub(crate) struct TurnMetadataBag {
     sandbox: Option<String>,
 }
 
+fn escape_non_ascii_to_json(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0; 2];
+            for code_unit in c.encode_utf16(&mut buf) {
+                write!(&mut out, "\\u{:04x}", *code_unit).expect("writing to string failed");
+            }
+        }
+    }
+    out
+}
+
 impl TurnMetadataBag {
     fn to_header_value(&self) -> Option<String> {
-        serde_json::to_string(self).ok()
+        serde_json::to_string(self).ok().map(|json| escape_non_ascii_to_json(&json))
     }
 }
 
@@ -297,6 +313,41 @@ mod tests {
             workspace.get("has_changes").and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn turn_metadata_bag_escapes_non_ascii() {
+        let mut workspaces = BTreeMap::new();
+        let mut urls = BTreeMap::new();
+        urls.insert("origin".to_string(), "http://server/日本語".to_string());
+
+        let mut workspace = TurnMetadataWorkspace::default();
+        workspace.associated_remote_urls = Some(urls);
+        workspaces.insert("C:\\パス".to_string(), workspace);
+
+        let bag = TurnMetadataBag {
+            turn_id: Some("test-turn".to_string()),
+            workspaces,
+            sandbox: None,
+        };
+
+        let header = bag.to_header_value().expect("header should be present");
+
+        // Assert that all characters are ASCII
+        assert!(header.is_ascii());
+        // Assert that it does not literally contain the Japanese characters
+        assert!(!header.contains("日本語"));
+        assert!(!header.contains("パス"));
+
+        // Verify it parses back accurately
+        let parsed: Value = serde_json::from_str(&header).expect("should parse back to valid JSON");
+
+        let root = parsed.get("workspaces").and_then(Value::as_object).expect("workspaces");
+        let workspace = root.get("C:\\パス").and_then(Value::as_object).expect("C:\\パス workspace");
+        let remote_urls = workspace.get("associated_remote_urls").and_then(Value::as_object).expect("associated_remote_urls");
+        let origin = remote_urls.get("origin").and_then(Value::as_str).expect("origin");
+
+        assert_eq!(origin, "http://server/日本語");
     }
 
     #[test]
